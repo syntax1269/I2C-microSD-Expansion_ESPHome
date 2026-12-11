@@ -1,0 +1,289 @@
+# I²C microSD Expansion — ESPHome component
+
+**FAT storage and six expansion pins in your ESPHome configuration, over two I²C
+wires. No address to look up, no YAML boilerplate per module.**
+
+The I²C microSD Expansion module owns the SD card, the FAT filesystem, the
+expansion pins and the LED-strip timing. ESPHome talks to it through this
+external component, so a node can log readings to a card, read a settings file
+back, or switch an extra pin — without an SD driver, an SPI bus or a filesystem
+stack in the ESP32's flash.
+
+The component is the ESPHome host library for the
+[I²C microSD Expansion](https://github.com/syntax1269/I2C-microSD-Expansion)
+module. The same wire protocol, revision 2, is implemented by the
+[Arduino](https://github.com/syntax1269/I2C-microSD-Expansion_Arduino),
+[CircuitPython](https://github.com/syntax1269/I2C_microSD_Expansion_CircuitPython),
+[MicroPython](https://github.com/syntax1269/I2C_microSD_Expansion_MicroPython),
+[Qwiic Python](https://github.com/syntax1269/I2C_microSD_Expansion_Qwiic_Py),
+[ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) and
+[Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr) ports.
+
+---
+
+## What the component does on its own
+
+| Task | How it is handled |
+|---|---|
+| Find the module | Scans `0x6A`–`0x6F` at start-up. Accepts a candidate only when it answers with a revision-2 STATUS frame and an identification banner that starts with `v<digit>` and names the product. |
+| Pick the address | Uses the address that answered. A second module on the same bus gets its own entry. |
+| Learn the limits | Reads the CAPABILITIES frame, checks its CRC-16, and takes the path length and read/write block sizes from it. A module that predates the frame falls back to the baseline limits. |
+| Report what the module can do | Publishes the supported feature bits from both capability bitmaps. |
+| Set the FAT timestamp clock | If a `time` source is configured, the module clock is set from it at start-up and once an hour, so new files carry real dates. |
+| Recover from a reset | A module that stops answering is rediscovered on a later poll instead of needing a restart of the node. |
+| Keep entities quiet | Only the entities you configure are created. Nothing is polled that no entity asks for. |
+
+Everything is done with fixed buffers: the component allocates nothing at run
+time.
+
+## Hardware check
+
+On an ESP8266 (ESP-01S, SDA = GPIO2, SCL = GPIO0, 100 kHz) this component was
+run against a module with a FAT card:
+
+* discovery found the module at `0x6E`, without an `address:` line;
+* the CAPABILITIES frame passed its CRC-16 (`path 259 B`, write and read block
+  `128 B`, one open file);
+* `write_file()` wrote 100 bytes and 200 bytes, and `read_file()` read each one
+  back byte for byte; a 5-byte append then read back as the same 205 bytes;
+* `file_size()`, `file_exists()` and `remove_file()` gave the right answers;
+* `set_pin_mode()`, `pwm_write()` and `write_pin()` ran on PB2, PB3 and PA5, the
+  three pins this board breaks out; PA0, PA1 and PA4 read as absent and their
+  commands were refused;
+* `set_clock()`, `read_clock()`, `save_config()` and `firmware_banner()`
+  returned what the module reported;
+* `append_file()` wrote CSV rows to the card, each call returning `true`;
+* `change_address(0x6B)` moved the module, and the next boot discovered it at
+  `0x6B` — the saved address survived the reset.
+
+The example configurations ran on the same bench with no crash and no failed
+call. The log holds one timing note: a card write takes tens of milliseconds,
+which is longer than the 50 ms ESPHome expects from a lambda.
+
+The ESP32, ESP32-S3 and ESP32-C3 paths are covered by the compile checks in the
+publish workflow, not by a bench run.
+
+## Requirements
+
+* ESPHome **2026.11 or newer** (the component is built and validated against
+  2026.11.3), on an ESP32, ESP32-S3, ESP32-C3 or ESP8266.
+* An I²C microSD Expansion module with a microSD card — FAT16/FAT32, or an
+  exFAT card the module can format in place.
+* SDA, SCL, GND and power. No level shifter and no external pull-ups: the module
+  handles 3.3 V and 5 V bus logic and fits 3.3 kΩ pull-ups.
+
+## Wiring
+
+| Host | Module |
+|---|---|
+| Any GPIO (example uses GPIO21) | SDA |
+| Any GPIO (example uses GPIO22) | SCL |
+| GND | GND |
+| 3.3 V **or** 5 V | Power (one supply only — never both) |
+
+The module's expansion pins are 3.3 V logic. A 5 V WS2812B strip needs a level
+shifter on its data input.
+
+## Install
+
+Point ESPHome at this repository. The component is under `components/`, which is
+where `external_components` looks:
+
+```yaml
+external_components:
+  - source: github://syntax1269/I2C-microSD-Expansion_ESPHome
+    components: [i2c_microsd_expansion]
+```
+
+From a checkout of the repository, use the local path instead:
+
+```yaml
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [i2c_microsd_expansion]
+```
+
+## Quick start
+
+```yaml
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  scan: true
+  frequency: 400kHz
+
+i2c_microsd_expansion:
+  id: microsd
+  update_interval: 30s
+
+sensor:
+  - platform: i2c_microsd_expansion
+    i2c_microsd_expansion_id: microsd
+    type: card_free_space
+    name: "Card free space"
+
+text_sensor:
+  - platform: i2c_microsd_expansion
+    i2c_microsd_expansion_id: microsd
+    type: firmware_version
+    name: "Module firmware"
+```
+
+That is the whole configuration. There is no `address:` line and no per-module
+setup: the hub finds the module, reads its capabilities and starts polling.
+
+The complete example is [examples/quickstart.yaml](examples/quickstart.yaml).
+
+## Configuration
+
+### Hub
+
+```yaml
+i2c_microsd_expansion:
+  id: microsd            # optional
+  address: 0x6C          # optional; discovery is the default
+  update_interval: 60s   # how often card and module state is read
+  time_id: home_time     # optional; keeps the module clock set
+  sync_time: true        # set to false to leave the module clock alone
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `address` | — | Probe this address first, then continue scanning. Use it when a module was moved outside `0x6A`–`0x6F`, or to reach a specific module first. |
+| `update_interval` | `60s` | Poll period for card, temperature and clock readings. |
+| `time_id` | — | An ESPHome `time` source. The module clock is set from it at start-up and once an hour. |
+| `sync_time` | `true` | Set to `false` to keep the module's own clock. |
+
+### Entities
+
+| Platform | `type` | Publishes |
+|---|---|---|
+| `sensor` | `card_free_space` | Free bytes, from free clusters and the cluster size the card reports |
+| `sensor` | `card_capacity` | Capacity in bytes, from the sector count |
+| `sensor` | `card_used` | Used percentage |
+| `sensor` | `card_sck` | The card's negotiated SPI clock in Hz |
+| `sensor` | `temperature` | Module die temperature in °C |
+| `sensor` | `module_clock` | Measured module CPU clock in Hz |
+| `binary_sensor` | `card_present` | Whether a card is inserted |
+| `text_sensor` | `firmware_version` | First line of the identification banner |
+| `text_sensor` | `card_type` | FAT type and card class |
+| `text_sensor` | `volume_name` | FAT volume label |
+| `text_sensor` | `features` | Supported feature bits from the capability frame |
+| `button` | `reboot` | Restart the module |
+| `button` | `save_config` | Persist pin modes and the I²C address to EEPROM |
+| `button` | `sync_clock` | Set the module clock from the time source now |
+
+Every entity takes `i2c_microsd_expansion_id` to name its hub. Several modules
+on one bus are separate hubs with separate ids.
+
+## Writing and reading files
+
+File calls are made from a lambda. Paths are NUL-terminated ASCII; the component
+checks the length against the module's reported `max_path` before any bus
+traffic.
+
+```yaml
+interval:
+  - interval: 60s
+    then:
+      - lambda: |-
+          char row[64];
+          snprintf(row, sizeof(row), "%.1f,%u\n",
+                   id(room_temperature).state, (unsigned) millis() / 1000);
+          if (!id(microsd).append_file("log.csv",
+                                       reinterpret_cast<const uint8_t *>(row),
+                                       strlen(row))) {
+            ESP_LOGW("logger", "append failed, error %u", id(microsd).last_error());
+          }
+```
+
+| Call | Behaviour |
+|---|---|
+| `write_file(path, data, len)` | Create or truncate, write in flow-paced blocks, flush and close. |
+| `append_file(path, data, len)` | Append in blocks. Each block is one append-and-close on the module, so a short append is already durable. |
+| `read_file(path, buffer, capacity, &read_len)` | Open, stream into your buffer until the card's end of file, close. |
+| `file_exists(path, &exists)` | Checked query: `false` means the query failed, `*exists` is the answer. |
+| `file_size(path, &size)` | Checked query for the byte size. |
+| `remove_file(path)` · `make_dir(path)` · `remove_dir(path)` | Directory and file housekeeping. |
+| `set_clock(...)` · `read_clock(...)` · `sync_clock_from_time()` | FAT timestamps. |
+| `reboot()` · `save_config()` · `format_card(mode)` | Module housekeeping. `format_card()` is destructive and uses a 300 s budget. |
+| `change_address(new_address)` | Move the module to `0x6A`–`0x6F`, follow it there and save the address to EEPROM. Discovery finds it there on the next boot, so no `address:` line is needed. |
+| `set_pin_mode(pin, mode)` · `write_pin(pin, level)` · `pwm_write(pin, duty)` | Expansion pins. These return the bus answer: a pin the module does not have is refused. |
+| `card_present(&present)` · `card_info(&info)` · `firmware_banner(buffer, size)` | Card and module information. |
+| `module_present()` · `module_address()` · `capabilities()` · `last_error()` | State of the hub. |
+
+Pin numbers are the module's own: `0` = PA0, `1` = PA1, `2` = PB2, `3` = PB3,
+`4` = PA4, `5` = PA5. Pin modes are `0` digital output, `1` PWM, `2` digital
+input, `3` input with pull-up, `4` analog input. PA0 is digital only; PA5, PB2,
+PA1 and PA4 add PWM.
+
+## Examples
+
+| File | What it shows |
+|---|---|
+| [`examples/README.md`](examples/README.md) | Index and the conventions every example shares |
+| [`examples/quickstart.yaml`](examples/quickstart.yaml) | Discovery, the card sensors and the module entities — the five-minute introduction |
+| [`examples/address-change/`](examples/address-change/) | Move the module from `0x6E` to `0x6B` and back from ESPHome, with a live address entity and the Home Assistant service form |
+| [`examples/data-logger/`](examples/data-logger/) | Append one CSV row per interval, check the result, publish the last write state |
+| [`examples/file-manager/`](examples/file-manager/) | Write, append, read, check and delete a file from text entities and buttons |
+| [`examples/expansion-pins/`](examples/expansion-pins/) | A PWM dimmer on PB2 and a heartbeat output on PA0, with the pin modes written once |
+| [`examples/card-maintenance/`](examples/card-maintenance/) | `card_info()` details, a guarded `format_card()` and the restart button |
+
+Each example is a standalone configuration: copy it into your ESPHome folder
+and run `esphome run <file>.yaml`.
+
+## Design notes
+
+* **One file per module at a time.** That is the module's design. `write_file()`
+  and `append_file()` close what they open.
+* **Committed, not transactional.** A successful write means the module reported
+  the bytes written to the card. A power cut during card-internal work or a FAT
+  metadata update can still damage the filesystem; keep one record per line and
+  validate on read.
+* **Fixed time budgets.** Operations wait up to 15 s, commits up to 30 s and a
+  format up to 300 s. The component does not read the bus clock, so a very slow
+  bus needs a longer budget for the biggest files.
+* **Bounded buffers.** One 260-byte transaction buffer plus a 112-byte banner.
+  No allocation in the component.
+* **Polling, not interrupts.** Every read happens in `update()` or in a lambda
+  you call; the I²C bus is never touched from an ISR.
+* **Sharing the bus.** The module is one device on the ESPHome `i2c` component.
+  Other devices on the same bus are unaffected, and a second module is a second
+  hub entry.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `No module answered at 0x6A-0x6F` | Wiring, no common ground, or both supplies connected | Check SDA/SCL/GND and power; run `i2c:` with `scan: true` and look for the address in the log |
+| The module is found but reads fail | Bus clock too high for the wiring | Lower `frequency` to `100kHz` |
+| `No usable capabilities frame` | Firmware older than the CAPABILITIES command | Not fatal: baseline limits are used and the rest of the API works |
+| Entities stay `unknown` | `update_interval` not reached yet, or no card | Wait one interval; check the `card_present` entity |
+| Card not mounted | exFAT or unformatted card | Call `format_card(0)` once — it rebuilds the FAT in place |
+| `append_file()` fails mid-record | Bus or card error during a block | Treat the file as a valid prefix; add a checksum per line |
+| Module unresponsive after bad traffic | Out-of-order or invalid command latched the state | Press the `reboot` button; retrying alone will not clear it |
+
+## Documentation
+
+* [docs/index.md](docs/index.md) — configuration, entities and design notes.
+* [docs/api.md](docs/api.md) — the callable API, for lambdas.
+* `wiki/Protocol-Reference.md` — the wire protocol, for direct I²C work.
+* Ready-to-run example: [examples/quickstart.yaml](examples/quickstart.yaml).
+
+Build the documentation locally:
+
+```sh
+pip install -r docs/requirements.txt
+sphinx-build -b html docs _build/html
+```
+
+## Ownership
+
+This port is owned and maintained solely by
+[syntax1269](https://github.com/syntax1269).
+
+## License
+
+MIT. See [LICENSE](LICENSE). Not affiliated with the SD Association.

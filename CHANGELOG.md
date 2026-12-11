@@ -1,0 +1,76 @@
+# Changelog
+
+All notable changes to the ESPHome component are recorded here. The format
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the port
+uses [semantic versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-11
+
+### Added
+
+- ESPHome external component (`i2c_microsd_expansion`) for the I²C microSD
+  Expansion module, as a polling hub on the ESPHome `i2c` component.
+- Address discovery: the hub scans `0x6A`–`0x6F`, and accepts a candidate only
+  when it answers with a revision-2 STATUS frame and an identification banner
+  that starts with `v<digit>` and names the product. No `address:` line is
+  required; a configured address is probed first and the scan continues after
+  it.
+- Automatic configuration from the CAPABILITIES frame: validated with its
+  CRC-16, the frame supplies the firmware triplet, both feature bitmaps, the
+  path limit and the read and write block sizes. A module that predates the
+  command falls back to the baseline protocol limits.
+- Automatic FAT timestamp clock: with a `time` source configured, the module
+  clock is set at start-up and once an hour.
+- Automatic recovery: a module that stops answering is rediscovered on a later
+  poll instead of needing a node restart. A module that is absent at boot is not
+  fatal either: discovery keeps running on every update, so a module connected
+  or powered later is found without a restart.
+- Entities: `card_free_space`, `card_capacity`, `card_used`, `card_sck`,
+  `temperature` and `module_clock` sensors; `card_present` binary sensor;
+  `firmware_version`, `card_type`, `volume_name` and `features` text sensors;
+  `reboot`, `save_config` and `sync_clock` buttons.
+- Lambda-callable API: `write_file`, `append_file`, `read_file`,
+  `file_exists`, `file_size`, `remove_file`, `make_dir`, `remove_dir`,
+  `set_clock`, `read_clock`, `sync_clock_from_time`, `reboot`, `save_config`,
+  `format_card`, `set_pin_mode`, `write_pin`, `pwm_write`, `card_present`,
+  `card_info`, `firmware_banner`, `module_present`, `module_address`,
+  `capabilities` and `last_error`.
+- Address change from ESPHome: `change_address()` sends `0x16`, proves the
+  move by probing the new address (with a settle window, because the module
+  restarts its I²C peripheral), follows the module there and saves the address
+  to EEPROM, so discovery finds it at the new address on the next boot.
+- Flow-paced writes sized by the module's reported block limits, and a
+  completion algorithm that reads `STATUS.op_done` before submitting and waits
+  for it to advance.
+- Examples with walkthroughs: `examples/quickstart.yaml` (discovery and every
+  entity), `examples/address-change/` (move the module off `0x6E`),
+  `examples/data-logger/` (one CSV row per interval), `examples/file-manager/`
+  (write, append, read, check and delete from entities), `examples/expansion-pins/`
+  (a PWM dimmer and a heartbeat output on the module's pins) and
+  `examples/card-maintenance/` (card details, a guarded format and a restart),
+  plus an example index.
+- Sphinx documentation for the component, its entities, its lambda API and the
+  address change.
+
+### Fixed
+
+- File writes, file queries and the pin, clock and EEPROM commands waited for
+  the module's completion counter. Only commands that start an operation
+  advance that counter, so these calls held the bus for their full timeout and
+  then reported failure. Each command is now awaited on the mechanism the
+  protocol defines for it: the counter for operations and queries, the bus
+  answer for state changes.
+- The read stream asks for a block and drains it in one transaction, and the
+  drain length comes from the module's `txAvail` field. Earlier the read never
+  requested a block, so a file read returned zero bytes.
+- `read_file()` closes the file when it returns, including when the caller's
+  buffer filled early. An open file blocked the next file call.
+- A filename is sent with its NUL terminator, as the protocol requires.
+- A write block is capped at 127 bytes, so the command byte and the block fit
+  the 128-byte I2C transaction buffer of the bus component.
+- A write checks the module's committed-byte counter after `CLOSE_FLUSH`, so a
+  short commit is reported instead of a success.
+- An operation timeout logs the module's last state and error code, so a stalled
+  call says what the module was doing.
+
+[0.1.0]: https://github.com/syntax1269/I2C-microSD-Expansion_ESPHome/releases/tag/v0.1.0
