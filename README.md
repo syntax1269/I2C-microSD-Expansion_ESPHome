@@ -245,6 +245,18 @@ and run `esphome run <file>.yaml`.
 * **Fixed time budgets.** Operations wait up to 15 s, commits up to 30 s and a
   format up to 300 s. The component does not read the bus clock, so a very slow
   bus needs a longer budget for the biggest files.
+* **Blocking budget.** A call can block the ESPHome loop for up to 15 s
+  (operation), 30 s (commit) or 300 s (format) when the module is mid-reboot or
+  the bus glitches. The module has its own watchdog: a lock-up resets the module
+  and releases SDA and SCL, so the 15 s figure is the host's retry ceiling for a
+  bus that stays stuck, not a normal module state. ESPHome expects a lambda to
+  return in tens of milliseconds. Prefer one short append per interval (the
+  data-logger pattern), check `module_present()` before a call, and do not call
+  `format_card()` from a   lambda unless a 300 s block is acceptable.
+* **Reboot waits.** `reboot()` is a watchdog reset on the module. Let the module
+  answer again before the next call; a call sent immediately after `reboot()`
+  can race the reset and returns an error. If the module is not present, let
+  discovery find it before sending `reboot()`.
 * **Bounded buffers.** One 260-byte transaction buffer plus a 112-byte banner.
   No allocation in the component.
 * **Polling, not interrupts.** Every read happens in `update()` or in a lambda
