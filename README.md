@@ -19,6 +19,8 @@ module. The same wire protocol, revision 2, is implemented by the
 [ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) and
 [Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr) ports.
 
+**Where to buy:** the assembled [I²C microSD Expansion Module](https://www.tindie.com/products/uniquediscoveries/i2c-microsd-expansion-module/) is available from Unique Discoveries on Tindie.
+
 ---
 
 ## What the component does on its own
@@ -205,7 +207,10 @@ interval:
 | `append_file(path, data, len)` | Append in blocks. Each block is one append-and-close on the module, so a short append is already durable. |
 | `read_file(path, buffer, capacity, &read_len)` | Open, stream into your buffer until the card's end of file, close. |
 | `file_exists(path, &exists)` | Checked query: `false` means the query failed, `*exists` is the answer. |
-| `file_size(path, &size)` | Checked query for the byte size. |
+| `file_size(path, &size)` | Checked query for the byte size (32-bit, deprecated; use `file_size64`). |
+| `file_size64(path, &size)` | Checked 64-bit size query (`FILE_SIZE64`, firmware v19.12+). |
+| `open_write(path)` · `open_read(path)` · `open_read_write(path)` · `read(...)` · `write(...)` · `close()` | Offset-based file handle. `open_read` starts the stream on the first `read()`, and `open_read_write` opens without truncating. |
+| `seek(offset, origin)` · `tell(&cursor)` · `position()` | Position the open file (`origin` `0` only), query the 64-bit cursor, or read the cached cursor (refreshed after 5 s idle). |
 | `remove_file(path)` · `make_dir(path)` · `remove_dir(path)` | Directory and file housekeeping. |
 | `set_clock(...)` · `read_clock(...)` · `sync_clock_from_time()` | FAT timestamps. |
 | `reboot()` · `save_config()` · `format_card(mode)` | Module housekeeping. `format_card()` is destructive and uses a 300 s budget. Mode `0` auto (FAT16/FAT32 up to 32 GiB, exFAT above), `1` force FAT, `2` force exFAT. |
@@ -235,7 +240,7 @@ with any non-zero mask is authoritative for all six slots.
 
 `format_card(0)` chooses FAT16/FAT32 on cards up to 32 GiB and exFAT above
 32 GiB; `format_card(1)` forces FAT and `format_card(2)` forces exFAT. Mode `2`
-needs exFAT support (CAPABILITIES bitmap B bit 24) and a card of at least
+needs exFAT support (CAPABILITIES bitmap B bit 8) and a card of at least
 512 MiB. Every format mode erases the card; older firmware rejects mode `2`.
 
 ## Examples
@@ -247,6 +252,7 @@ needs exFAT support (CAPABILITIES bitmap B bit 24) and a card of at least
 | [`examples/address-change/`](examples/address-change/) | Move the module from `0x6E` to `0x6B` and back from ESPHome, with a live address entity and the Home Assistant service form |
 | [`examples/data-logger/`](examples/data-logger/) | Append one CSV row per interval, check the result, publish the last write state |
 | [`examples/file-manager/`](examples/file-manager/) | Write, append, read, check and delete a file from text entities and buttons |
+| [`examples/file-position/`](examples/file-position/) | Seek, tell, resume-open, 64-bit size and the storage-mode check from a button |
 | [`examples/expansion-pins/`](examples/expansion-pins/) | A PWM dimmer on PA5 and a heartbeat output on logical pin 2 (PB2 or PA6), with the pin modes written once |
 | [`examples/card-maintenance/`](examples/card-maintenance/) | `card_info()` details, a guarded `format_card()` and the restart button |
 
@@ -298,6 +304,7 @@ and run `esphome run <file>.yaml`.
 
 ## Documentation
 
+* Published documentation: <https://i2c-microsd-expansion-esphome.readthedocs.io/>
 * [docs/index.md](docs/index.md) — configuration, entities and design notes.
 * [docs/api.md](docs/api.md) — the callable API, for lambdas.
 * `wiki/Protocol-Reference.md` — the wire protocol, for direct I²C work.
