@@ -53,9 +53,9 @@ uint8_t pin_slot(uint8_t pin) {
   switch (pin) {
     case PIN_PA5:
       return 0;
-    case PIN_PB2:
+    case PIN_PA6:
       return 1;
-    case PIN_PB3:
+    case PIN_PA7:
       return 2;
     case PIN_PA0:
       return 3;
@@ -140,13 +140,12 @@ const FeatureBit kFeatureBits[] = {
 }  // namespace
 
 const char *Capabilities::pin_name(uint8_t pin) const {
-  static const char *const kScheme0[] = {"PA5", "PB2", "PB3", "PA0", "PA1", "PA4"};
-  static const char *const kScheme1[] = {"PA5", "PA6", "PA7", "PA0", "PA1", "PA4"};
+  static const char *const kNames[] = {"PA5", "PA6", "PA7", "PA0", "PA1", "PA4"};
   const uint8_t slot = pin_slot(pin);
   if (slot >= 6) {
     return "?";
   }
-  return (this->pin_name_scheme == 1 ? kScheme1 : kScheme0)[slot];
+  return kNames[slot];
 }
 
 uint8_t Capabilities::pin_mode_mask(uint8_t pin) const {
@@ -205,7 +204,7 @@ void I2CMicroSDExpansion::update() {
   this->failures_ = 0;
 
   if (this->sync_time_ && this->time_ != nullptr &&
-      (millis() - this->last_clock_sync_) >= kClockSyncIntervalMs) {
+      (!this->clock_synced_ || (millis() - this->last_clock_sync_) >= kClockSyncIntervalMs)) {
     this->sync_clock_from_time();
   }
   this->publish_card_();
@@ -224,7 +223,7 @@ void I2CMicroSDExpansion::dump_config() {
                 static_cast<unsigned>(this->caps_.max_path), static_cast<unsigned>(this->caps_.max_rx_block),
                 static_cast<unsigned>(this->caps_.max_tx_block), static_cast<unsigned>(this->caps_.max_open_files));
   ESP_LOGCONFIG(TAG, "  Pin layout: %s, valid mode masks %02X %02X %02X %02X %02X %02X",
-                this->caps_.pin_name_scheme == 1 ? "PA5/PA6/PA7/PA0/PA1/PA4" : "PA5/PB2/PB3/PA0/PA1/PA4",
+                "PA5/PA6/PA7/PA0/PA1/PA4",
                 static_cast<unsigned>(this->caps_.pin_valid_modes[0]), static_cast<unsigned>(this->caps_.pin_valid_modes[1]),
                 static_cast<unsigned>(this->caps_.pin_valid_modes[2]), static_cast<unsigned>(this->caps_.pin_valid_modes[3]),
                 static_cast<unsigned>(this->caps_.pin_valid_modes[4]), static_cast<unsigned>(this->caps_.pin_valid_modes[5]));
@@ -239,6 +238,7 @@ void I2CMicroSDExpansion::dump_config() {
 // ---------------------------------------------------------------------------
 
 bool I2CMicroSDExpansion::discover_() {
+  const uint8_t previous_address = this->address_;
   uint8_t candidates[8];
   size_t count = 0;
   if (this->address_fixed_ || this->found_) {
@@ -268,6 +268,9 @@ bool I2CMicroSDExpansion::discover_() {
     this->found_ = true;
     this->failures_ = 0;
     this->discovery_warned_ = false;
+    // A module that just restarted has its clock back at the default date.
+    // Force the next poll to set it again from the time source.
+    this->clock_synced_ = false;
     if (this->read_capabilities_()) {
       ESP_LOGI(TAG, "Capabilities: path %u B, write block %u B, read block %u B",
                static_cast<unsigned>(this->caps_.max_path), static_cast<unsigned>(this->caps_.max_rx_block),
@@ -279,6 +282,10 @@ bool I2CMicroSDExpansion::discover_() {
     this->publish_features_();
     return true;
   }
+
+  // A failed probe leaves address_ on the last candidate it tried. Restore the
+  // previous address so the warning and module_address() are not misleading.
+  this->address_ = previous_address;
 
   // Say what to check the first time discovery fails, then keep the log quiet
   // until the module answers again: a node without a module must not print the
@@ -378,7 +385,7 @@ bool I2CMicroSDExpansion::read_capabilities_() {
   caps.max_open_files = frame[20];
   caps.storage_mode = frame[21];
   caps.max_name_bytes = frame[22];
-  caps.pin_name_scheme = frame[23] == 1 ? 1 : 0;
+  caps.pin_name_scheme = 1;
   bool any_pin_mode = false;
   for (size_t i = 0; i < 6; i++) {
     caps.pin_valid_modes[i] = frame[24 + i] & 0x1F;
@@ -386,13 +393,10 @@ bool I2CMicroSDExpansion::read_capabilities_() {
   }
   if (!any_pin_mode) {
     if (caps.expansion_pin_count == 6) {
-      caps.pin_name_scheme = 1;
       const uint8_t fallback[6] = {0x1F, 0x1D, 0x1D, 0x0D, 0x0F, 0x1F};
       memcpy(caps.pin_valid_modes, fallback, sizeof(fallback));
     } else {
-      caps.pin_name_scheme = 0;
-      const uint8_t fallback[6] = {0x1F, 0x0F, 0x0F, 0x00, 0x00, 0x00};
-      memcpy(caps.pin_valid_modes, fallback, sizeof(fallback));
+      memset(caps.pin_valid_modes, 0, sizeof(caps.pin_valid_modes));
     }
   }
 
@@ -1227,8 +1231,12 @@ bool I2CMicroSDExpansion::sync_clock_from_time() {
     ESP_LOGD(TAG, "Time source is not valid yet");
     return false;
   }
-  this->last_clock_sync_ = millis();
-  return this->set_clock(now.year, now.month, now.day_of_month, now.hour, now.minute, now.second);
+  const bool ok = this->set_clock(now.year, now.month, now.day_of_month, now.hour, now.minute, now.second);
+  if (ok) {
+    this->last_clock_sync_ = millis();
+    this->clock_synced_ = true;
+  }
+  return ok;
 #else
   ESP_LOGD(TAG, "No time component is configured; the module clock is left alone");
   return false;
@@ -1331,11 +1339,11 @@ bool I2CMicroSDExpansion::pin_command_(uint8_t pin, bool control, uint8_t value)
     case PIN_PA5:
       command = control ? CMD_PA5_CONTROL : CMD_PA5_SET_MODE;
       break;
-    case PIN_PB2:
-      command = control ? CMD_PB2_CONTROL : CMD_PB2_SET_MODE;
+    case PIN_PA6:
+      command = control ? CMD_PA6_CONTROL : CMD_PA6_SET_MODE;
       break;
-    case PIN_PB3:
-      command = control ? CMD_PB3_CONTROL : CMD_PB3_SET_MODE;
+    case PIN_PA7:
+      command = control ? CMD_PA7_CONTROL : CMD_PA7_SET_MODE;
       break;
     case PIN_PA0:
       command = control ? CMD_PA0_CONTROL : CMD_PA0_SET_MODE;

@@ -34,10 +34,13 @@ The hub is designed to need as little YAML as possible:
 
 ## Requirements
 
-* ESPHome 2026.11 or newer, on an ESP32, ESP32-S3, ESP32-C3 or ESP8266.
+* ESPHome 2026.12.1 (tested release), on an ESP32, ESP32-S3, ESP32-C3 or ESP8266. `ports.json` is the authoritative release version; the external component has no manifest version field and `docs/conf.py`/`CHANGELOG.md` mirror it.
 * An I²C microSD Expansion module with a microSD card — FAT16, FAT32 or exFAT
   (the module can format a card in place).
-* SDA, SCL, GND and one supply — 3.3 V or 5 V, never both.
+* SDA, SCL, GND and one supply on VIN — 3.3 V or 5 V, never both. SDA/SCL are
+  level-translated (external side VIN-referenced, MCU side 3.3 V) so 3.3 V and
+  5 V host logic is accepted. Expansion pins are direct 3.3 V MCU pins and are
+  not 5 V tolerant (absolute maximum VDD + 0.3 V = 3.6 V at VDD = 3.3 V).
 
 ## Installation
 
@@ -69,7 +72,7 @@ line is needed.
 | `address` | I²C address | discovered | Probe this address first, then scan `0x6A`–`0x6F` |
 | `update_interval` | time | `60s` | Poll period for card, temperature and clock readings |
 | `time_id` | ID | — | Time source for the module's FAT timestamp clock |
-| `sync_time` | boolean | `true` | Set the module clock from `time_id` at start-up and hourly |
+| `sync_time` | boolean | `true` | Set the module clock from `time_id` on the next poll after start-up (within one `update_interval`), after rediscovery and hourly; retries on each poll until the time source is valid |
 
 ### Sensors
 
@@ -168,7 +171,8 @@ after the move.
   what they open.
 * **Committed, not transactional.** A successful write means the module reported
   the bytes written to the card. A power cut during card-internal work can still
-  damage the filesystem, so keep one record per line and validate on read.
+  damage the filesystem and may require filesystem repair or a reformat, so keep
+  one record per line and validate on read.
 * **Fixed budgets.** Operations wait up to 15 s, commits up to 30 s and a format
   up to 300 s. The component does not read the bus clock. The module has its own
   watchdog: a lock-up resets the module and releases SDA/SCL, so these are the
