@@ -18,6 +18,7 @@ module. The same wire protocol, revision 2, is implemented by the
 [Qwiic Python](https://github.com/syntax1269/I2C_microSD_Expansion_Qwiic_Py),
 [ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) and
 [Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr) ports.
+Source and issue tracker: [I2C-microSD-Expansion_ESPHome](https://github.com/syntax1269/I2C-microSD-Expansion_ESPHome).
 
 **Where to buy:** the assembled [I²C microSD Expansion Module](https://www.tindie.com/products/uniquediscoveries/i2c-microsd-expansion-module/) is available from Unique Discoveries on Tindie.
 
@@ -198,6 +199,26 @@ File calls are made from a lambda. Paths are NUL-terminated ASCII; the component
 checks the length against the module's reported `max_path` before any bus
 traffic.
 
+### Queued non-blocking operations
+
+`submit_write_file()`, `submit_append_file()`, `submit_read_file()` and
+`submit_format_card()` copy their input into a fixed 1024-byte buffer and return
+at once. `loop()` advances the job with at most one I²C transaction per call,
+and `update()` only requests a refresh without touching storage. One operation
+runs at a time; a second submit while busy returns `false` with
+`last_error() == ERR_INVALID` (5). Payloads over 1024 bytes are refused with
+`ERR_OVERFLOW` (6). Poll `operation_state()` (`IDLE`, `RUNNING`, `DONE`,
+`ERROR`), `operation_busy()`, `last_operation()` and `operation_data()` from a
+lambda or `interval`; `cancel_operation()` drops the running job. When the
+module is unavailable, numeric sensors publish `NaN`, text sensors `"unknown"`
+and `card_present` `false`.
+
+### Blocking file helpers
+
+The calls in this section and the rest of the API table are **BLOCKING — avoid
+in frequent lambdas/loop**: they wait on the bus for up to 15 s (operation),
+30 s (commit) or 300 s (format). Use the queued API for long or frequent work.
+
 ```yaml
 interval:
   - interval: 60s
@@ -218,7 +239,7 @@ interval:
 | `write_file(path, data, len)` | Create or truncate, write in flow-paced blocks, flush and close. |
 | `append_file(path, data, len)` | Append in blocks. Each block is one append-and-close on the module, so a short append is already durable. |
 | `read_file(path, buffer, capacity, &read_len)` | Open, stream into your buffer until the card's end of file, close. |
-| `file_exists(path, &exists)` | Checked query: `false` means the query failed, `*exists` is the answer. |
+| `file_exists(path, &exists)` | Checked query: `false` means the query failed, `*exists` is the answer. Refused locally with `ERR_INVALID` while a write handle is streaming; read-only handles may query. |
 | `file_size(path, &size)` | Checked query for the byte size (32-bit, deprecated; use `file_size64`). |
 | `file_size64(path, &size)` | Checked 64-bit size query (`FILE_SIZE64`, firmware v19.12+). |
 | `open_write(path)` · `open_read(path)` · `open_read_write(path)` · `read(...)` · `write(...)` · `close()` | Offset-based file handle. `open_read` starts the stream on the first `read()`, and `open_read_write` opens without truncating. |
@@ -265,6 +286,7 @@ needs exFAT support (CAPABILITIES bitmap B bit 8) and a card of at least
 | [`examples/quickstart.yaml`](examples/quickstart.yaml) | Discovery, the card sensors and the module entities — the five-minute introduction |
 | [`examples/address-change/`](examples/address-change/) | Move the module from `0x6E` to `0x6B` and back from ESPHome, with a live address entity and the Home Assistant service form |
 | [`examples/data-logger/`](examples/data-logger/) | Append one CSV row per interval, check the result, publish the last write state |
+| [`examples/queued-write/`](examples/queued-write/) | Queue a write from a button and poll `operation_state()` without blocking the loop |
 | [`examples/file-manager/`](examples/file-manager/) | Write, append, read, check and delete a file from text entities and buttons |
 | [`examples/file-position/`](examples/file-position/) | Seek, tell, resume-open, 64-bit size and the storage-mode check from a button |
 | [`examples/expansion-pins/`](examples/expansion-pins/) | A PWM dimmer on PA5 and a heartbeat output on logical pin 2 (PA6 or PA6), with the pin modes written once |
@@ -286,14 +308,12 @@ and run `esphome run <file>.yaml`.
 * **Fixed time budgets.** Operations wait up to 15 s, commits up to 30 s and a
   format up to 300 s. The component does not read the bus clock, so a very slow
   bus needs a longer budget for the biggest files.
-* **Blocking budget.** A call can block the ESPHome loop for up to 15 s
-  (operation), 30 s (commit) or 300 s (format) when the module is mid-reboot or
-  the bus glitches. The module has its own watchdog: a lock-up resets the module
-  and releases SDA and SCL, so the 15 s figure is the host's retry ceiling for a
-  bus that stays stuck, not a normal module state. ESPHome expects a lambda to
-  return in tens of milliseconds. Prefer one short append per interval (the
-  data-logger pattern), check `module_present()` before a call, and do not call
-  `format_card()` from a   lambda unless a 300 s block is acceptable.
+* **Loop safety.** Queued operations perform at most one I²C transaction per
+  `loop()` call and never block `update()`. The legacy blocking helpers can hold
+  the ESPHome loop for up to 15 s (operation), 30 s (commit) or 300 s (format)
+  when the module is mid-reboot or the bus glitches; they are suitable only for
+  short occasional calls. ESPHome expects a lambda to return in tens of
+  milliseconds, so prefer the queued API for writes, reads and format.
 * **Reboot waits.** `reboot()` is a watchdog reset on the module. Let the module
   answer again before the next call; a call sent immediately after `reboot()`
   can race the reset and returns an error. If the module is not present, let
@@ -322,6 +342,22 @@ and run `esphome run <file>.yaml`.
 
 This port has no raw-sector API. When the cached capability frame reports raw block mode (`storage_mode == 1`), file, directory, query, format and positioning calls are refused locally with `ERR_WRONG_MODE` (`11`) before bus traffic. See the [raw block mode guide](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/raw-block-mode.md) for the mode contract and warnings.
 
+## Host tests
+
+Host-side component tests compile off-target with a C++17 compiler and
+scripted ESPHome/I2C stubs (no board or ESPHome install needed):
+
+```sh
+cd ports/ESPHome
+g++ -std=c++17 -Wall -Wextra -I tests/host/stubs -I ../../tests/conformance -I components/i2c_microsd_expansion \
+  components/i2c_microsd_expansion/i2c_microsd_expansion.cpp tests/host/test_component.cpp \
+  -o /tmp/esphome_host && /tmp/esphome_host
+```
+
+Expected output: `ESPHome host tests: 31 passed` (all 22 shared conformance
+scenarios plus discovery, queue, timeout and entity checks). See
+[tests/host/README.md](tests/host/README.md).
+
 ## Documentation
 
 * Published documentation: <https://i2c-microsd-expansion-esphome.readthedocs.io/>
@@ -345,3 +381,8 @@ This port is owned and maintained solely by
 ## License
 
 MIT. See [LICENSE](LICENSE). Not affiliated with the SD Association.
+
+
+## Ownership and concurrency
+
+Multiple modules at different addresses on one bus are supported with separate `i2c_microsd_expansion` component ids. One active host controller owns each module/address; one active file session and one async operation are allowed per module. ESPHome is single-threaded loop code: call only from main/loop/lambda context, never from an ISR; the queued API rejects a concurrent submit; blocking helpers block the loop. See the [central contract](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/concurrency-and-ownership.md) for the per-port matrix.
