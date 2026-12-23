@@ -146,6 +146,32 @@ const char *fat_type_name(uint8_t fat_type) {
   }
 }
 
+const char *operation_kind_name(OperationKind kind) {
+  switch (kind) {
+    case OperationKind::WRITE_FILE:
+      return "write";
+    case OperationKind::APPEND_FILE:
+      return "append";
+    case OperationKind::READ_FILE:
+      return "read";
+    case OperationKind::FORMAT_CARD:
+      return "format";
+    default:
+      return "queued";
+  }
+}
+
+const char *durability_name(OperationDurability durability) {
+  switch (durability) {
+    case OperationDurability::KNOWN:
+      return "KNOWN";
+    case OperationDurability::UNKNOWN:
+      return "UNKNOWN";
+    default:
+      return "NOT_APPLICABLE";
+  }
+}
+
 struct FeatureBit {
   uint32_t mask;
   bool bitmap_b;
@@ -228,7 +254,8 @@ void I2CMicroSDExpansion::update() {
 }
 
 void I2CMicroSDExpansion::loop() {
-  if (this->job_.state == OperationState::RUNNING || this->job_.state == OperationState::CANCEL_PENDING) {
+  if (this->job_.state == OperationState::RUNNING || this->job_.state == OperationState::CANCEL_PENDING ||
+      (this->job_.state == OperationState::DETACHED && this->job_step_ != JS_IDLE)) {
     this->step_operation_();
     return;
   }
@@ -1822,6 +1849,8 @@ void I2CMicroSDExpansion::cancel_operation() {
 }
 
 void I2CMicroSDExpansion::fail_job_(uint8_t error) {
+  ESP_LOGW(TAG, "Queued %s operation failed: state ERROR, error %u", operation_kind_name(this->job_.kind),
+           static_cast<unsigned>(error));
   this->job_.state = OperationState::ERROR;
   this->job_.error = error;
   this->last_error_ = error;
@@ -1846,6 +1875,13 @@ void I2CMicroSDExpansion::finish_job_() {
 }
 
 void I2CMicroSDExpansion::finish_cancelled_(uint8_t error, OperationDurability durability) {
+  if (error == ERR_NONE && durability != OperationDurability::UNKNOWN) {
+    ESP_LOGI(TAG, "Queued %s operation cancelled: state CANCELLED, error %u, durability %s",
+             operation_kind_name(this->job_.kind), static_cast<unsigned>(error), durability_name(durability));
+  } else {
+    ESP_LOGW(TAG, "Queued %s operation cancelled: state CANCELLED, error %u, durability %s",
+             operation_kind_name(this->job_.kind), static_cast<unsigned>(error), durability_name(durability));
+  }
   this->job_.state = OperationState::CANCELLED;
   this->job_.error = error;
   this->last_error_ = error;
@@ -1855,6 +1891,13 @@ void I2CMicroSDExpansion::finish_cancelled_(uint8_t error, OperationDurability d
 }
 
 void I2CMicroSDExpansion::detach_job_(uint8_t error) {
+  if (this->job_.state == OperationState::DETACHED) {
+    ESP_LOGD(TAG, "Detached %s operation close retry failed: state DETACHED, error %u; next poll retries",
+             operation_kind_name(this->job_.kind), static_cast<unsigned>(error));
+    this->job_step_ = JS_IDLE;
+    this->clear_file_state_();
+    return;
+  }
   this->job_.state = OperationState::DETACHED;
   this->job_.error = error;
   this->last_error_ = error;
@@ -1863,6 +1906,10 @@ void I2CMicroSDExpansion::detach_job_(uint8_t error) {
   this->job_.remote_started = true;
   this->job_step_ = JS_IDLE;
   this->clear_file_state_();
+  ESP_LOGW(TAG,
+           "Queued %s operation detached: state DETACHED, error %u, durability UNKNOWN; recovery retries the close "
+           "on the next poll, or call reboot()",
+           operation_kind_name(this->job_.kind), static_cast<unsigned>(error));
 }
 
 void I2CMicroSDExpansion::reset_job_idle_() {
@@ -1877,12 +1924,14 @@ void I2CMicroSDExpansion::reset_job_idle_() {
 }
 
 void I2CMicroSDExpansion::step_operation_() {
-  if (this->job_.state != OperationState::RUNNING && this->job_.state != OperationState::CANCEL_PENDING) {
+  const bool recovering = this->job_.state == OperationState::DETACHED;
+  if ((this->job_.state != OperationState::RUNNING && this->job_.state != OperationState::CANCEL_PENDING && !recovering) ||
+      this->job_step_ == JS_IDLE) {
     return;
   }
   const bool cancelling = this->job_.state == OperationState::CANCEL_PENDING;
   if (static_cast<int32_t>(millis() - this->deadline_ms_) >= 0) {
-    if (cancelling) {
+    if (cancelling || recovering) {
       this->detach_job_(ERR_CARD);
     } else {
       this->fail_job_(ERR_CARD);
@@ -2390,11 +2439,19 @@ void I2CMicroSDExpansion::step_operation_() {
         return;
       }
       if (frame.state == ST_ERROR || frame.error != ERR_NONE) {
+        if (recovering && frame.op_done == this->op_baseline_) {
+          return;
+        }
         this->detach_job_(frame.error != ERR_NONE ? frame.error : static_cast<uint8_t>(ERR_CARD));
         return;
       }
       if (frame.op_done == this->op_baseline_ ||
           (frame.state != ST_COMPLETE && frame.state != ST_TX_READY)) {
+        return;
+      }
+      if (recovering) {
+        ESP_LOGI(TAG, "Detached %s operation reconciled: state IDLE", operation_kind_name(this->job_.kind));
+        this->reset_job_idle_();
         return;
       }
       if (this->job_.kind == OperationKind::WRITE_FILE) {
@@ -2489,6 +2546,17 @@ void I2CMicroSDExpansion::step_housekeeping_() {
         return;
       }
       this->failures_ = 0;
+      if (this->job_.state == OperationState::DETACHED) {
+        if (frame.state == ST_IDLE || frame.state == ST_COMPLETE || frame.state == ST_ERROR ||
+            frame.state == ST_TX_READY) {
+          this->op_baseline_ = frame.op_done;
+          this->deadline_ms_ = millis() + kCommitTimeoutMs;
+          this->job_step_ = JS_CANCEL_CLOSE_CMD;
+        }
+        this->refresh_pending_ = false;
+        this->housekeeping_step_ = 0;
+        return;
+      }
       this->housekeeping_step_ = 1;
       return;
     }
