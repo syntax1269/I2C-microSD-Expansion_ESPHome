@@ -574,6 +574,39 @@ void test_metadata_queries_refused_during_write_session() {
   assert(sd.close());
 }
 
+void test_write_then_read_query_guard() {
+  g_ms = 1000;
+  FakeBus bus;
+  I2CMicroSDExpansion sd;
+  sd.set_i2c_bus(&bus);
+  sd.setup();
+  uint8_t seed[16];
+  memset(seed, 'S', sizeof(seed));
+  assert(sd.write_file("RW.TXT", seed, sizeof(seed)));
+  assert(sd.open_read_write("RW.TXT"));
+  uint8_t payload[100];
+  memset(payload, 'W', sizeof(payload));
+  assert(sd.write(payload, sizeof(payload)));
+  assert(sd.seek(0, SEEK_ORIGIN_START));
+  uint8_t head[8] = {};
+  size_t read_len = 0;
+  assert(sd.read(head, sizeof(head), &read_len));
+  assert(read_len == 8);
+  int before = bus.call_count;
+  bool exists = true;
+  uint32_t size = 77;
+  uint64_t size64 = 77;
+  assert(!sd.file_exists("OTHER.BIN", &exists));
+  assert(!exists);
+  assert(sd.last_error() == ERR_INVALID);
+  assert(!sd.file_size("OTHER.BIN", &size));
+  assert(sd.last_error() == ERR_INVALID);
+  assert(!sd.file_size64("OTHER.BIN", &size64));
+  assert(sd.last_error() == ERR_INVALID);
+  assert(bus.call_count == before);
+  assert(sd.close());
+}
+
 void test_operation_read_data_is_bounded() {
   g_ms = 1000;
   FakeBus bus;
@@ -1213,6 +1246,10 @@ void test_scenario_one_open_file() {
   assert(sd.close());
 }
 
+void test_scenario_write_then_read_guard() {
+  test_write_then_read_query_guard();
+}
+
 struct ScriptedScenarioCase {
   const char *id;
   void (*fn)();
@@ -1241,6 +1278,7 @@ const ScriptedScenarioCase kScriptedScenarios[] = {
     {"read-prefetch-seek", test_scenario_read_prefetch_seek},
     {"stale-capability-cache", test_scenario_stale_capability_cache},
     {"one-open-file", test_scenario_one_open_file},
+    {"write-then-read-guard", test_scenario_write_then_read_guard},
 };
 
 void run_scripted_scenarios() {
@@ -1308,8 +1346,9 @@ int main() {
   test_busy_rejects_second_submit();
   test_format_timeout_budget();
   test_metadata_queries_refused_during_write_session();
+  test_write_then_read_query_guard();
   test_operation_read_data_is_bounded();
   run_scripted_scenarios();
-  std::puts("ESPHome host tests: 31 passed");
+  std::puts("ESPHome host tests: 33 passed");
   return 0;
 }
