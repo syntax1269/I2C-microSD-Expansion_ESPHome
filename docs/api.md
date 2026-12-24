@@ -143,9 +143,14 @@ not a remote abort, and the protocol has no remote cancel command.
   error, byte count, `remote_started` and `durability` are preserved. Repeated
   calls after cancellation or detach are no-ops with no bus traffic.
 
-When no module has answered, `update()` and the failure threshold publish
-`NaN` to every numeric sensor, `"unknown"` to every text sensor and `false` to
-`card_present`. The regular blocking helpers are labelled **BLOCKING — avoid
+Three consecutive failed housekeeping `STATUS` polls mark the module
+unavailable and publish `NaN` to every numeric sensor, `"unknown"` to every
+text sensor and `false` to `card_present`. Later polls keep discovering the
+module, probing one candidate address per `loop()` call so a missing module
+does not block the loop; when it answers again, the banner and features are
+republished at discovery and the card sensors refresh on the next housekeeping
+cycle. The
+regular blocking helpers are labelled **BLOCKING — avoid
 in frequent lambdas/loop**; the queued API is the loop-safe path.
 
 The metadata queries `file_exists()`, `file_size()` and `file_size64()` refuse
@@ -228,7 +233,7 @@ until you press `save_config` or call it.
 | `pin_name(pin)` | `const char *` | Resolved pin name from the layout, e.g. `PA6` on six-pin |
 | `pin_mode_mask(pin)` | `uint8_t` | Valid mode bitmask for a pin; `0` means absent |
 | `pin_supports_mode(pin, mode)` | `bool` | True when the pin exists and its mask allows the mode |
-| `last_error()` | `uint8_t` | Protocol error of the last failed call: `0` none, `1` no file, `2` open failed, `3` card, `4` queue full, `5` invalid, `6` overflow |
+| `last_error()` | `uint8_t` | Protocol error of the last failed call: `0` none, `1` no file, `2` open failed, `3` card, `4` queue full, `5` invalid, `6` overflow; cleared to `0` on a clean queued completion or cancellation, detached reconciliation, or a rediscovery or `reboot()` that resets a busy job |
 
 See the [raw block mode guide](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/raw-block-mode.md) for the full mode-switch contract and safety warnings. `capabilities().storage_mode` is capability byte 21: `0` = file mode, `1` =
 raw block mode. This component has no raw-sector calls; in cached raw mode it refuses file calls locally with `ERR_WRONG_MODE` (11). While raw mode is active the module file API is disabled and
@@ -262,8 +267,9 @@ recovered module would otherwise report the next operation's completion as this
 one's.
 
 `last_error()` reports the protocol error code of the last failure. It is
-overwritten by later traffic, so check it immediately after the call that
-failed.
+overwritten by later traffic, and a clean queued completion or cancellation,
+detached reconciliation, or a rediscovery or `reboot()` that resets a busy job
+clears it to `ERR_NONE`; check it immediately after the call that failed.
 
 
 ## Ownership and concurrency

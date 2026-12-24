@@ -1618,10 +1618,12 @@ void test_rediscovery_clears_detached_job() {
   sd.loop();
   assert(sd.operation_state() == OperationState::DETACHED);
   assert(sd.operation_busy());
+  assert(sd.last_error() == ERR_CARD);
   assert(sd.rediscover());
   assert(sd.module_present());
   assert(sd.operation_state() == OperationState::IDLE);
   assert(!sd.operation_busy());
+  assert(sd.last_error() == ERR_NONE);
   assert(sd.submit_write_file("/NEXT.BIN", data, sizeof(data)));
   assert(finish_scripted_job(sd, bus));
   assert(sd.operation_state() == OperationState::DONE);
@@ -1651,6 +1653,7 @@ void test_detached_job_recovers_on_housekeeping() {
   assert(sd.operation_state() == OperationState::DETACHED);
   assert(sd.operation_busy());
   assert(sd.module_present());
+  assert(sd.last_error() == ERR_CARD);
   int before = bus.call_count;
   sd.update();
   sd.loop();
@@ -1664,6 +1667,7 @@ void test_detached_job_recovers_on_housekeeping() {
   assert(sd.operation_state() == OperationState::IDLE);
   assert(!sd.operation_busy());
   assert(sd.last_operation().state == OperationState::IDLE);
+  assert(sd.last_error() == ERR_NONE);
   assert(!bus.active(0x6E).file_open);
   assert(sd.submit_write_file("/NEXT.BIN", data, 8));
   assert(finish_scripted_job(sd, bus));
@@ -1760,6 +1764,88 @@ void test_detached_recovery_waits_for_settled_status() {
   assert(sd.operation_state() == OperationState::DONE);
 }
 
+void test_detached_recovery_waits_through_stale_error() {
+  g_ms = 1000;
+  test::ScriptedBus bus;
+  I2CMicroSDExpansion sd;
+  sd.set_i2c_bus(&bus);
+  sd.setup();
+  const uint8_t data[4] = {'e', 'r', 'r', 'o'};
+  assert(sd.submit_write_file("/E.BIN", data, sizeof(data)));
+  sd.loop();
+  sd.loop();
+  sd.cancel_operation();
+  g_ms += 40000;
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(bus.active(0x6E).file_open);
+  const int baseline = bus.active(0x6E).op_done;
+  sd.update();
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  bus.active(0x6E).completion_delay_polls = 1;
+  bus.active(0x6E).forced_status_state = ST_ERROR;
+  bus.active(0x6E).forced_status_error = ERR_CARD;
+  bus.active(0x6E).forced_status_done = baseline;
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(sd.operation_busy());
+  bus.active(0x6E).forced_status_state = -1;
+  bus.active(0x6E).forced_status_error = -1;
+  bus.active(0x6E).forced_status_done = -1;
+  sd.loop();
+  assert(sd.operation_state() == OperationState::IDLE);
+  assert(!sd.operation_busy());
+  assert(!bus.active(0x6E).file_open);
+  assert(sd.submit_write_file("/NEXT.BIN", data, sizeof(data)));
+  assert(finish_scripted_job(sd, bus));
+  assert(sd.operation_state() == OperationState::DONE);
+}
+
+void test_detached_recovery_deadline_retries() {
+  g_ms = 1000;
+  test::ScriptedBus bus;
+  I2CMicroSDExpansion sd;
+  sd.set_i2c_bus(&bus);
+  sd.setup();
+  const uint8_t data[4] = {'d', 'e', 'a', 'd'};
+  assert(sd.submit_write_file("/D.BIN", data, sizeof(data)));
+  sd.loop();
+  sd.loop();
+  sd.cancel_operation();
+  g_ms += 40000;
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(bus.active(0x6E).file_open);
+  sd.update();
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  g_ms += 31000;
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(sd.operation_busy());
+  const OperationResult &res = sd.last_operation();
+  assert(res.kind == OperationKind::WRITE_FILE);
+  assert(res.error == ERR_CARD);
+  assert(res.bytes == 0);
+  assert(res.durability == OperationDurability::UNKNOWN);
+  assert(res.remote_started);
+  assert(bus.active(0x6E).file_open);
+  sd.update();
+  sd.loop();
+  for (int i = 0; i < 4 && sd.operation_state() == OperationState::DETACHED; ++i) {
+    sd.loop();
+  }
+  assert(sd.operation_state() == OperationState::IDLE);
+  assert(!sd.operation_busy());
+  assert(!bus.active(0x6E).file_open);
+  assert(sd.submit_write_file("/NEXT.BIN", data, sizeof(data)));
+  assert(finish_scripted_job(sd, bus));
+  assert(sd.operation_state() == OperationState::DONE);
+}
+
 void test_cancel_cleanup_failure_detaches_until_reboot() {
   g_ms = 1000;
   test::ScriptedBus bus;
@@ -1795,6 +1881,7 @@ void test_cancel_cleanup_failure_detaches_until_reboot() {
   assert(sd.reboot());
   assert(sd.operation_state() == OperationState::IDLE);
   assert(!sd.operation_busy());
+  assert(sd.last_error() == ERR_NONE);
   assert(!sd.module_present());
   sd.update();
   sd.loop();
@@ -1803,6 +1890,205 @@ void test_cancel_cleanup_failure_detaches_until_reboot() {
   assert(finish_scripted_job(sd, bus));
   assert(sd.operation_state() == OperationState::DONE);
   assert(bus.active(0x6E).files["/NEXT.BIN"].size() == sizeof(data));
+}
+
+void test_detached_append_job_recovers_without_session() {
+  g_ms = 1000;
+  test::ScriptedBus bus;
+  I2CMicroSDExpansion sd;
+  sd.set_i2c_bus(&bus);
+  sd.setup();
+  const uint8_t data[4] = {'a', 'p', 'p', 'd'};
+  bus.active(0x6E).completion_delay_polls = 2;
+  assert(sd.submit_append_file("/A.BIN", data, sizeof(data)));
+  for (int i = 0; i < 3; ++i) {
+    sd.loop();
+  }
+  assert(sd.operation_state() == OperationState::RUNNING);
+  assert(bus.active(0x6E).pending_command == CMD_APPEND_FILE);
+  assert(!bus.active(0x6E).file_open);
+  sd.cancel_operation();
+  assert(sd.operation_state() == OperationState::CANCEL_PENDING);
+  bus.active(0x6E).fail_status_reads = 1;
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(sd.operation_busy());
+  assert(sd.last_error() == ERR_CARD);
+  assert(!bus.active(0x6E).file_open);
+  sd.update();
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(sd.operation_busy());
+  assert(bus.active(0x6E).pending_command == CMD_APPEND_FILE);
+  assert(bus.active(0x6E).pending_polls_left == 1);
+  assert(!bus.active(0x6E).file_open);
+  sd.update();
+  sd.loop();
+  assert(sd.operation_state() == OperationState::DETACHED);
+  assert(bus.active(0x6E).pending_command == 0);
+  sd.loop();
+  sd.loop();
+  assert(sd.operation_state() == OperationState::IDLE);
+  assert(!sd.operation_busy());
+  assert(sd.last_operation().state == OperationState::IDLE);
+  assert(sd.last_error() == ERR_NONE);
+  assert(!bus.active(0x6E).file_open);
+  assert(bus.active(0x6E).files["/A.BIN"].size() == sizeof(data));
+  assert(sd.submit_write_file("/NEXT.BIN", data, sizeof(data)));
+  assert(finish_scripted_job(sd, bus));
+  assert(sd.operation_state() == OperationState::DONE);
+  assert(bus.active(0x6E).files["/NEXT.BIN"].size() == sizeof(data));
+}
+
+void test_physical_module_loss_publishes_unavailable() {
+  g_ms = 1000;
+  test::ScriptedBus bus;
+  I2CMicroSDExpansion sd;
+  sd.set_i2c_bus(&bus);
+  sensor::Sensor free_space, capacity, used, temperature, module_clock, sck;
+  binary_sensor::BinarySensor present;
+  text_sensor::TextSensor firmware, card_type, volume, features;
+  configure_entities(sd, &free_space, &capacity, &used, &temperature, &module_clock, &sck, &present,
+                     &firmware, &card_type, &volume, &features);
+  sd.setup();
+  assert(sd.module_present());
+  sd.update();
+  for (int i = 0; i < 6; ++i) {
+    sd.loop();
+  }
+  assert(present.state);
+  assert(firmware.state == "v1.0.0 microSD Expansion");
+  assert(!std::isnan(free_space.state));
+  assert(!std::isnan(capacity.state));
+  assert(!std::isnan(used.state));
+  assert(!std::isnan(temperature.state));
+  assert(!std::isnan(module_clock.state));
+  assert(!std::isnan(sck.state));
+  assert(card_type.state != "unknown");
+  assert(features.state != "unknown");
+
+  // One failed status poll stays available. A successful poll resets the
+  // streak, so the next two failures still stay below the threshold.
+  bus.active(0x6E).present = false;
+  sd.update();
+  sd.loop();
+  assert(sd.module_present());
+  assert(present.state);
+  assert(!std::isnan(capacity.state));
+  bus.active(0x6E).present = true;
+  sd.update();
+  for (int i = 0; i < 6; ++i) {
+    sd.loop();
+  }
+  assert(sd.module_present());
+  assert(present.state);
+  assert(!std::isnan(capacity.state));
+
+  // Cut module power: every I2C transaction times out.
+  bus.active(0x6E).present = false;
+
+  // Two failed status polls stay below the three-poll threshold and keep
+  // the last published values.
+  for (int i = 0; i < 2; ++i) {
+    sd.update();
+    sd.loop();
+    assert(sd.module_present());
+    assert(present.state);
+    assert(firmware.state == "v1.0.0 microSD Expansion");
+    assert(!std::isnan(capacity.state));
+  }
+
+  // The third consecutive failed poll publishes unavailable entities.
+  sd.update();
+  sd.loop();
+  assert(!sd.module_present());
+  assert(std::isnan(free_space.state));
+  assert(std::isnan(capacity.state));
+  assert(std::isnan(used.state));
+  assert(std::isnan(temperature.state));
+  assert(std::isnan(module_clock.state));
+  assert(std::isnan(sck.state));
+  assert(!present.state);
+  assert(firmware.state == "unknown");
+  assert(card_type.state == "unknown");
+  assert(volume.state == "unknown");
+  assert(features.state == "unknown");
+
+  // While the module stays absent, later polls keep the unavailable state.
+  sd.update();
+  for (int i = 0; i < 8; ++i) {
+    sd.loop();
+  }
+  assert(!sd.module_present());
+  assert(std::isnan(capacity.state));
+  assert(!present.state);
+  assert(firmware.state == "unknown");
+
+  // Power returns: discovery republishes the banner and features, and the
+  // next housekeeping cycle restores the card values.
+  bus.active(0x6E).present = true;
+  sd.update();
+  sd.loop();
+  assert(sd.module_present());
+  assert(firmware.state == "v1.0.0 microSD Expansion");
+  assert(features.state != "unknown");
+  sd.update();
+  for (int i = 0; i < 6; ++i) {
+    sd.loop();
+  }
+  assert(present.state);
+  assert(!std::isnan(free_space.state));
+  assert(!std::isnan(capacity.state));
+  assert(!std::isnan(used.state));
+  assert(!std::isnan(temperature.state));
+  assert(!std::isnan(module_clock.state));
+  assert(!std::isnan(sck.state));
+  assert(card_type.state != "unknown");
+  assert(volume.state != "unknown");
+}
+
+void test_absent_discovery_probes_one_candidate_per_loop() {
+  g_ms = 1000;
+  test::ScriptedBus bus;
+  I2CMicroSDExpansion sd;
+  sd.set_i2c_bus(&bus);
+  sd.setup();
+  assert(sd.module_present());
+
+  // Lose the module and run the three failed polls that mark it unavailable.
+  bus.active(0x6E).present = false;
+  for (int i = 0; i < 3; ++i) {
+    sd.update();
+    sd.loop();
+  }
+  assert(!sd.module_present());
+
+  // One update starts one scan. Each loop call probes one candidate address
+  // and returns, so a missing module cannot block loop() for the whole scan.
+  sd.update();
+  for (int i = 0; i < 6; ++i) {
+    int before = bus.attempt_count;
+    sd.loop();
+    assert(bus.attempt_count - before == 1);
+    assert(!sd.module_present());
+  }
+  // The scan is complete; later loop calls without a new update stay idle.
+  int before = bus.attempt_count;
+  sd.loop();
+  assert(bus.attempt_count == before);
+
+  // A module at another address is found across loop calls, one probe each.
+  bus.active(0x6F).present = true;
+  sd.update();
+  for (int i = 0; i < 5; ++i) {
+    before = bus.attempt_count;
+    sd.loop();
+    assert(bus.attempt_count - before == 1);
+    assert(!sd.module_present());
+  }
+  sd.loop();
+  assert(sd.module_present());
+  assert(sd.module_address() == 0x6F);
 }
 
 struct ScriptedScenarioCase {
@@ -1918,7 +2204,12 @@ int main() {
   test_detached_job_recovers_on_housekeeping();
   test_detached_job_recovers_after_timeout_with_retry();
   test_detached_recovery_waits_for_settled_status();
+  test_detached_recovery_waits_through_stale_error();
+  test_detached_recovery_deadline_retries();
+  test_detached_append_job_recovers_without_session();
+  test_physical_module_loss_publishes_unavailable();
+  test_absent_discovery_probes_one_candidate_per_loop();
   run_scripted_scenarios();
-  std::puts("ESPHome host tests: 48 passed");
+  std::puts("ESPHome host tests: 53 passed");
   return 0;
 }
